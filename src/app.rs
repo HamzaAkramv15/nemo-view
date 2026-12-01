@@ -44,6 +44,8 @@ pub enum Ev {
     Loaded(PathBuf, Result<crate::pic::Pic, String>),
     Skipped(PathBuf),
     Saved(Result<PathBuf, String>),
+    /// the screen reader asked to focus (false) or press (true) the control with this index
+    A11y(usize, bool),
 }
 
 enum Drag {
@@ -56,6 +58,8 @@ pub struct App {
     qh: QueueHandle<App>,
     handle: LoopHandle<'static, App>,
     tx: Sender<Ev>,
+    /// the controls of the last frame for the screen reader (nemo_px::a11y_bridge)
+    reader: nemo_px::a11y_bridge::Reader,
     load_tx: std::sync::mpsc::Sender<PathBuf>,
     /// что сейчас нужно (текущая и соседи): нить не декодирует то, мимо чего уже пролистали
     wanted: std::sync::Arc<std::sync::Mutex<Vec<PathBuf>>>,
@@ -162,6 +166,7 @@ pub fn run(mut v: V) {
         qh: qh.clone(),
         handle: handle.clone(),
         tx,
+        reader: Default::default(),
         load_tx,
         wanted,
         registry: RegistryState::new(&globals),
@@ -242,6 +247,15 @@ impl App {
         match e {
             Ev::Loaded(p, r) => self.v.on_loaded(p, r),
             Ev::Skipped(p) => self.v.on_skipped(p),
+            Ev::A11y(i, press) => {
+                // a press from the screen reader is a click on the control under the centre of that node
+                let act = self.reader.node(i).and_then(|n| nemo_px::a11y::zone_for(&self.zones, n)).map(|z| z.act.clone());
+                if let (true, Some(Act::Btn(b))) = (press, act) {
+                    self.v.btn(b);
+                    self.effects();
+                    self.dirty = true;
+                }
+            }
             Ev::Saved(r) => match r {
                 Ok(p) => {
                     // сохранили копию: показать её
@@ -343,9 +357,19 @@ impl App {
         };
         {
             let mut ui = Ui { cv: Canvas::new(buf, w, h), f: &mut self.fonts, ic: &mut self.icons, t: self.v.look.theme, zones: vec![], ptr: self.v.ptr, down: self.press_act.is_some(), anim: false, blink: true, tr: crate::i18n::tr };
+            self.reader.begin();
             crate::view::draw(&mut ui, &self.v, w, h);
             self.zones = std::mem::take(&mut ui.zones);
             self.anim = ui.anim;
+        }
+        {
+            let tx = self.tx.clone();
+            let title = self.v.title();
+            self.reader.end("", &title, move || {
+                Box::new(move |i, press| {
+                    let _ = tx.send(Ev::A11y(i, press));
+                })
+            });
         }
         if up {
             nemo_px::gfx::upscale(&scratch, w, h, unsafe { std::slice::from_raw_parts_mut(out_ptr, out_len) }, pw, ph);
